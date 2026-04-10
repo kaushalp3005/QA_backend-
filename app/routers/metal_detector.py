@@ -1,12 +1,12 @@
-from fastapi import APIRouter, Depends, HTTPException, status
-from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
+from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.orm import Session
 from sqlalchemy import desc
 import logging
+from typing import Literal
 
 from app.core.database import get_db
 from app.middleware.auth import get_current_user
-from app.models.metal_detector import MDRecord, MDEntry
+from app.models.metal_detector import MDRecord, MDEntry, MDRecord185, MDEntry185
 from app.schemas.metal_detector import (
     MDCreateRequest,
     MDSingleEntryRequest,
@@ -24,6 +24,13 @@ router = APIRouter(prefix="/metaldetector", tags=["metal-detector"])
 AUTHORIZED_EMAIL = "pooja.parkar@candorfoods.in"
 
 
+def get_models(warehouse: str):
+    """Return (RecordModel, EntryModel) based on warehouse selection."""
+    if warehouse == "A185":
+        return MDRecord185, MDEntry185
+    return MDRecord, MDEntry  # W202 default
+
+
 def require_authorized_user(current_user: dict = Depends(get_current_user)):
     """Only allow pooja.parkar@candorfoods.in to perform edit/delete operations."""
     email = current_user.get("email", "")
@@ -36,15 +43,20 @@ def require_authorized_user(current_user: dict = Depends(get_current_user)):
 
 
 @router.post("/")
-def create_metal_detector_records(payload: MDCreateRequest, db: Session = Depends(get_db)):
+def create_metal_detector_records(
+    payload: MDCreateRequest,
+    warehouse: str = Query("W202"),
+    db: Session = Depends(get_db),
+):
     """
     Create a new metal detector batch record with individual entries.
     """
     try:
+        RecordModel, EntryModel = get_models(warehouse)
         summary = payload.summaryRecord
 
-        # Create the parent record in md_records
-        db_record = MDRecord(
+        # Create the parent record
+        db_record = RecordModel(
             batch_id=payload.baseId,
             entry_date=summary.entry_date,
             entry_time=summary.entry_time,
@@ -61,9 +73,9 @@ def create_metal_detector_records(payload: MDCreateRequest, db: Session = Depend
         db.add(db_record)
         db.flush()  # Get the id before inserting entries
 
-        # Create individual entries in md_entry
+        # Create individual entries
         for entry in payload.entries:
-            db_entry = MDEntry(
+            db_entry = EntryModel(
                 record_id=db_record.id,
                 entry_date=entry.date,
                 entry_time=entry.time,
@@ -105,13 +117,18 @@ def create_metal_detector_records(payload: MDCreateRequest, db: Session = Depend
 
 
 @router.post("/entry")
-def save_single_entry(payload: MDSingleEntryRequest, db: Session = Depends(get_db)):
+def save_single_entry(
+    payload: MDSingleEntryRequest,
+    warehouse: str = Query("W202"),
+    db: Session = Depends(get_db),
+):
     """
     Save a single metal detector entry.
     If record_id is None, creates a new pending parent record first.
     Returns the record_id and entry_id.
     """
     try:
+        RecordModel, EntryModel = get_models(warehouse)
         entry = payload.entry
         record_id = payload.record_id
 
@@ -121,7 +138,7 @@ def save_single_entry(payload: MDSingleEntryRequest, db: Session = Depends(get_d
             now = datetime.now()
             base_id = f"MD{now.strftime('%Y%m%d%H%M%S')}"
 
-            db_record = MDRecord(
+            db_record = RecordModel(
                 batch_id=base_id,
                 entry_date=entry.date,
                 entry_time=entry.time,
@@ -139,12 +156,12 @@ def save_single_entry(payload: MDSingleEntryRequest, db: Session = Depends(get_d
             db.flush()
             record_id = db_record.id
         else:
-            db_record = db.query(MDRecord).filter(MDRecord.id == record_id).first()
+            db_record = db.query(RecordModel).filter(RecordModel.id == record_id).first()
             if not db_record:
                 raise HTTPException(status_code=404, detail="Record not found")
 
         # Create the entry
-        db_entry = MDEntry(
+        db_entry = EntryModel(
             record_id=record_id,
             entry_date=entry.date,
             entry_time=entry.time,
@@ -191,16 +208,21 @@ def save_single_entry(payload: MDSingleEntryRequest, db: Session = Depends(get_d
 
 
 @router.post("/{record_id}/finalize")
-def finalize_record(record_id: int, db: Session = Depends(get_db)):
+def finalize_record(
+    record_id: int,
+    warehouse: str = Query("W202"),
+    db: Session = Depends(get_db),
+):
     """
     Finalize a pending record - marks it as passed/needs_review based on entries.
     """
     try:
-        record = db.query(MDRecord).filter(MDRecord.id == record_id).first()
+        RecordModel, EntryModel = get_models(warehouse)
+        record = db.query(RecordModel).filter(RecordModel.id == record_id).first()
         if not record:
             raise HTTPException(status_code=404, detail="Record not found")
 
-        entries = db.query(MDEntry).filter(MDEntry.record_id == record_id).all()
+        entries = db.query(EntryModel).filter(EntryModel.record_id == record_id).all()
         if not entries:
             raise HTTPException(status_code=400, detail="No entries found for this record")
 
@@ -244,13 +266,18 @@ def finalize_record(record_id: int, db: Session = Depends(get_db)):
 
 
 @router.post("/{record_id}/cancel")
-def cancel_pending_record(record_id: int, db: Session = Depends(get_db)):
+def cancel_pending_record(
+    record_id: int,
+    warehouse: str = Query("W202"),
+    db: Session = Depends(get_db),
+):
     """
     Cancel and delete a pending record.
     Only works if the record is in 'pending' status and has no entries remaining.
     """
     try:
-        record = db.query(MDRecord).filter(MDRecord.id == record_id).first()
+        RecordModel, EntryModel = get_models(warehouse)
+        record = db.query(RecordModel).filter(RecordModel.id == record_id).first()
         if not record:
             raise HTTPException(status_code=404, detail="Record not found")
 
@@ -258,7 +285,7 @@ def cancel_pending_record(record_id: int, db: Session = Depends(get_db)):
             raise HTTPException(status_code=400, detail="Only pending records can be cancelled")
 
         # Check that all entries have been removed
-        entry_count = db.query(MDEntry).filter(MDEntry.record_id == record_id).count()
+        entry_count = db.query(EntryModel).filter(EntryModel.record_id == record_id).count()
         if entry_count > 0:
             raise HTTPException(
                 status_code=400,
@@ -282,17 +309,22 @@ def cancel_pending_record(record_id: int, db: Session = Depends(get_db)):
 
 
 @router.delete("/entry/{entry_id}")
-def delete_single_entry(entry_id: int, db: Session = Depends(get_db)):
+def delete_single_entry(
+    entry_id: int,
+    warehouse: str = Query("W202"),
+    db: Session = Depends(get_db),
+):
     """
     Delete a single entry from a pending record.
     """
     try:
-        entry = db.query(MDEntry).filter(MDEntry.id == entry_id).first()
+        RecordModel, EntryModel = get_models(warehouse)
+        entry = db.query(EntryModel).filter(EntryModel.id == entry_id).first()
         if not entry:
             raise HTTPException(status_code=404, detail="Entry not found")
 
         record_id = entry.record_id
-        record = db.query(MDRecord).filter(MDRecord.id == record_id).first()
+        record = db.query(RecordModel).filter(RecordModel.id == record_id).first()
 
         db.delete(entry)
 
@@ -318,20 +350,29 @@ def delete_single_entry(entry_id: int, db: Session = Depends(get_db)):
 
 
 @router.get("/", response_model=MDRecordListResponse)
-def get_metal_detector_records(db: Session = Depends(get_db)):
+def get_metal_detector_records(
+    warehouse: str = Query("W202"),
+    db: Session = Depends(get_db),
+):
     """
     Get all metal detector records (summary list).
     """
-    records = db.query(MDRecord).order_by(desc(MDRecord.created_at)).all()
+    RecordModel, _ = get_models(warehouse)
+    records = db.query(RecordModel).order_by(desc(RecordModel.created_at)).all()
     return {"records": records, "total": len(records)}
 
 
 @router.get("/{record_id}", response_model=MDRecordWithEntriesResponse)
-def get_metal_detector_record(record_id: int, db: Session = Depends(get_db)):
+def get_metal_detector_record(
+    record_id: int,
+    warehouse: str = Query("W202"),
+    db: Session = Depends(get_db),
+):
     """
     Get a specific metal detector record with all its entries.
     """
-    record = db.query(MDRecord).filter(MDRecord.id == record_id).first()
+    RecordModel, _ = get_models(warehouse)
+    record = db.query(RecordModel).filter(RecordModel.id == record_id).first()
     if not record:
         raise HTTPException(status_code=404, detail="Record not found")
     return record
@@ -341,6 +382,7 @@ def get_metal_detector_record(record_id: int, db: Session = Depends(get_db)):
 def update_metal_detector_record(
     record_id: int,
     payload: MDRecordUpdate,
+    warehouse: str = Query("W202"),
     current_user: dict = Depends(require_authorized_user),
     db: Session = Depends(get_db),
 ):
@@ -348,7 +390,8 @@ def update_metal_detector_record(
     Update a metal detector record and its entries.
     Only pooja.parkar@candorfoods.in is authorized.
     """
-    record = db.query(MDRecord).filter(MDRecord.id == record_id).first()
+    RecordModel, EntryModel = get_models(warehouse)
+    record = db.query(RecordModel).filter(RecordModel.id == record_id).first()
     if not record:
         raise HTTPException(status_code=404, detail="Record not found")
 
@@ -360,9 +403,9 @@ def update_metal_detector_record(
     # Update entries if provided
     if payload.entries is not None:
         existing_entries = (
-            db.query(MDEntry)
-            .filter(MDEntry.record_id == record_id)
-            .order_by(MDEntry.id)
+            db.query(EntryModel)
+            .filter(EntryModel.record_id == record_id)
+            .order_by(EntryModel.id)
             .all()
         )
         for i, entry_update in enumerate(payload.entries):
@@ -381,6 +424,7 @@ def update_metal_detector_record(
 def update_single_entry(
     entry_id: int,
     payload: MDEntryUpdate,
+    warehouse: str = Query("W202"),
     current_user: dict = Depends(require_authorized_user),
     db: Session = Depends(get_db),
 ):
@@ -388,7 +432,8 @@ def update_single_entry(
     Update a single metal detector entry by its ID.
     Only pooja.parkar@candorfoods.in is authorized.
     """
-    entry = db.query(MDEntry).filter(MDEntry.id == entry_id).first()
+    _, EntryModel = get_models(warehouse)
+    entry = db.query(EntryModel).filter(EntryModel.id == entry_id).first()
     if not entry:
         raise HTTPException(status_code=404, detail="Entry not found")
 
@@ -405,6 +450,7 @@ def update_single_entry(
 @router.delete("/{record_id}")
 def delete_metal_detector_record(
     record_id: int,
+    warehouse: str = Query("W202"),
     current_user: dict = Depends(require_authorized_user),
     db: Session = Depends(get_db),
 ):
@@ -412,7 +458,8 @@ def delete_metal_detector_record(
     Delete a metal detector record and all its entries.
     Only pooja.parkar@candorfoods.in is authorized.
     """
-    record = db.query(MDRecord).filter(MDRecord.id == record_id).first()
+    RecordModel, _ = get_models(warehouse)
+    record = db.query(RecordModel).filter(RecordModel.id == record_id).first()
     if not record:
         raise HTTPException(status_code=404, detail="Record not found")
 
